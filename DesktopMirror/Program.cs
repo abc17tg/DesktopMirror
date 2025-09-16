@@ -1,0 +1,658 @@
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32;
+using Timer = System.Windows.Forms.Timer;
+
+namespace DesktopMirror
+{
+    public partial class DesktopMirrorForm : Form
+    {
+        // --- Win32 imports & constants ---
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string lpszClass, string lpszWindow);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PostMessage(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr GetShellWindow();
+
+        // for getting the wallpaper path
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern bool SystemParametersInfo(int uAction, int uParam, StringBuilder lpvParam, int fuWinIni);
+        private const int SPI_GETDESKWALLPAPER = 0x0073;
+        private const int MAX_PATH = 260;
+
+        private const uint WM_MOUSEMOVE = 0x0200;
+        private const uint WM_LBUTTONDOWN = 0x0201;
+        private const uint WM_LBUTTONUP = 0x0202;
+        private const uint WM_LBUTTONDBLCLK = 0x0203;
+        private const uint MK_LBUTTON = 0x0001;
+
+        private const int INTER_CLICK_DELAY_MS = 60;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
+
+        // --- Fields ---
+        private Timer refreshTimer;
+        private PictureBox desktopPictureBox;
+        private int desktopWidth, desktopHeight;
+        private Bitmap cachedWallpaper = null;
+
+        private bool isDragging = false;
+        private Point dragStartPoint;
+
+        // The handle to the desktop list view (SysListView32) that contains icons
+        private IntPtr desktopListViewHwnd = IntPtr.Zero;
+        // The handle of the top-level desktop window we print (could be WorkerW/Progman)
+        private IntPtr desktopTopHwnd = IntPtr.Zero;
+
+        public DesktopMirrorForm()
+        {
+            InitializeComponent();
+            SetupForm();
+            FindDesktopHandles();
+            StartDesktopCapture();
+        }
+
+        private void InitializeComponent()
+        {
+            this.SuspendLayout();
+
+            this.AutoScaleDimensions = new SizeF(8F, 16F);
+            this.AutoScaleMode = AutoScaleMode.Font;
+            this.Name = "DesktopMirrorForm";
+            this.Text = "Desktop Mirror - Left-click to interact, ESC to exit";
+            this.TopMost = true;
+            this.StartPosition = FormStartPosition.CenterScreen;
+            this.BackColor = Color.Black;
+            this.FormBorderStyle = FormBorderStyle.None;
+            this.ShowIcon = true;
+            this.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+
+            // In InitializeComponent(): set SizeMode to Normal (we'll control scaling)
+            desktopPictureBox = new PictureBox();
+            desktopPictureBox.Dock = DockStyle.Fill;
+            desktopPictureBox.SizeMode = PictureBoxSizeMode.CenterImage; // we'll supply a bitmap sized to the control
+            desktopPictureBox.MouseDown += OnDesktopMouseDown;
+            desktopPictureBox.MouseMove += OnDesktopMouseMove;
+            desktopPictureBox.MouseUp += OnDesktopMouseUp;
+            desktopPictureBox.MouseDoubleClick += OnDesktopMouseDoubleClick;
+            desktopPictureBox.BackColor = Color.Black;
+            this.Controls.Add(desktopPictureBox);
+
+
+            this.ResumeLayout(false);
+        }
+
+        private void SetupForm()
+        {
+            // Get desktop (primary) dimensions
+            desktopWidth = Screen.PrimaryScreen.Bounds.Width;
+            desktopHeight = Screen.PrimaryScreen.Bounds.Height;
+            InitializeWallpaperCaching();
+
+            double aspectRatio = (double)desktopWidth / desktopHeight;
+            int initialHeight = 550;
+            int initialWidth = (int)(initialHeight * aspectRatio);
+            this.ClientSize = new Size(initialWidth, initialHeight);
+
+            // Keep on top
+            this.TopMost = true;
+        }
+
+        private void StartDesktopCapture()
+        {
+            refreshTimer = new Timer();
+            // you can choose between a single snapshot (set Interval to 0 and call Capture once),
+            // or periodic updates (e.g., 250ms). Here we keep periodic but capturing only desktop.
+            refreshTimer.Interval = 900; // ~3 FPS for desktop updates
+            refreshTimer.Tick += CaptureDesktop;
+            refreshTimer.Start();
+
+            // initial capture immediately
+            CaptureDesktop(null, null);
+        }
+
+        /// <summary>
+        /// Find the desktop top-level window and the SysListView32 that holds icons.
+        /// This enumerates top-level windows and searches for a child named "SHELLDLL_DefView"
+        /// then finds its child "SysListView32".
+        /// </summary>
+        private void FindDesktopHandles()
+        {
+            desktopListViewHwnd = IntPtr.Zero;
+            desktopTopHwnd = IntPtr.Zero;
+
+            // First try quick GetShellWindow -> try its child
+            IntPtr shell = GetShellWindow();
+            if (shell != IntPtr.Zero)
+            {
+                // Try to find SHELLDLL_DefView under it
+                IntPtr defView = FindWindowEx(shell, IntPtr.Zero, "SHELLDLL_DefView", null);
+                if (defView != IntPtr.Zero)
+                {
+                    IntPtr list = FindWindowEx(defView, IntPtr.Zero, "SysListView32", "FolderView");
+                    if (list == IntPtr.Zero)
+                        list = FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+
+                    if (list != IntPtr.Zero)
+                    {
+                        desktopListViewHwnd = list;
+                        desktopTopHwnd = shell;
+                        return;
+                    }
+                }
+            }
+
+            // Robust fallback: enumerate windows and find a window that has a SHELLDLL_DefView child
+            EnumWindows((hWnd, lParam) =>
+            {
+                // We skip invisible windows quickly by checking class name lengths
+                var className = new StringBuilder(256);
+                GetClassName(hWnd, className, className.Capacity);
+                string cls = className.ToString();
+                // Look for any top-level that contains SHELLDLL_DefView
+                IntPtr defView = FindWindowEx(hWnd, IntPtr.Zero, "SHELLDLL_DefView", null);
+                if (defView != IntPtr.Zero)
+                {
+                    IntPtr list = FindWindowEx(defView, IntPtr.Zero, "SysListView32", "FolderView");
+                    if (list == IntPtr.Zero) list = FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+
+                    if (list != IntPtr.Zero)
+                    {
+                        desktopListViewHwnd = list;
+                        desktopTopHwnd = hWnd;
+                        return false; // stop enumeration
+                    }
+                }
+                return true; // continue
+            }, IntPtr.Zero);
+        }
+
+        // Call this once in constructor (after InitializeComponent) to load and to start listening:
+        private void InitializeWallpaperCaching()
+        {
+            LoadWallpaper(); // initial load
+            SystemEvents.UserPreferenceChanged += SystemEvents_UserPreferenceChanged;
+        }
+
+        // Unsubscribe and dispose on close
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
+            cachedWallpaper?.Dispose();
+            cachedWallpaper = null;
+
+            // existing cleanup...
+            refreshTimer?.Stop();
+            refreshTimer?.Dispose();
+            desktopPictureBox?.Image?.Dispose();
+
+            base.OnFormClosed(e);
+        }
+
+        // Event handler: reload when desktop preference changes (wallpaper change triggers Desktop category)
+        private void SystemEvents_UserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+        {
+            if (e.Category == UserPreferenceCategory.Desktop)
+            {
+                // SystemEvents may be raised on a non-UI thread — marshal to UI thread
+                if (this.IsHandleCreated && !this.IsDisposed)
+                    this.BeginInvoke((Action)(() => LoadWallpaper()));
+                else
+                    LoadWallpaper();
+            }
+        }
+
+        // Get wallpaper file path using SPI_GETDESKWALLPAPER
+        private string GetWallpaperPath()
+        {
+            StringBuilder sb = new StringBuilder(MAX_PATH);
+            if (SystemParametersInfo(SPI_GETDESKWALLPAPER, sb.Capacity, sb, 0))
+            {
+                string path = sb.ToString();
+                if (!string.IsNullOrWhiteSpace(path))
+                    return path;
+            }
+            return null;
+        }
+
+        // Load wallpaper into cachedWallpaper (copy so file isn't locked), safely disposing old
+        private void LoadWallpaper()
+        {
+            string path = GetWallpaperPath();
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                // no wallpaper file (slideshow, solid color, or missing). Dispose existing.
+                var old = System.Threading.Interlocked.Exchange(ref cachedWallpaper, null);
+                old?.Dispose();
+                return;
+            }
+
+            try
+            {
+                // Load without locking file: read into memory stream, then create Bitmap copy
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var src = Image.FromStream(fs))
+                {
+                    // create a copy (Bitmap) that does NOT retain file locks
+                    var bmpCopy = new Bitmap(src.Width, src.Height, PixelFormat.Format24bppRgb);
+                    using (Graphics g = Graphics.FromImage(bmpCopy))
+                    {
+                        g.DrawImage(src, 0, 0, src.Width, src.Height);
+                    }
+
+                    // swap atomically and dispose old
+                    var old = System.Threading.Interlocked.Exchange(ref cachedWallpaper, bmpCopy);
+                    old?.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                // if loading fails, clear cache and optionally log
+                System.Diagnostics.Debug.WriteLine($"LoadWallpaper failed: {ex.Message}");
+                var old = System.Threading.Interlocked.Exchange(ref cachedWallpaper, null);
+                old?.Dispose();
+            }
+        }
+
+        private void CaptureDesktop(object sender, EventArgs e)
+        {
+            try
+            {
+                // Ensure we have desktop handles
+                if (desktopTopHwnd == IntPtr.Zero || desktopListViewHwnd == IntPtr.Zero)
+                    FindDesktopHandles();
+
+                // If not found, fallback to full screen copy (no icons-only capture possible)
+                if (desktopTopHwnd == IntPtr.Zero)
+                {
+                    CaptureFullScreenToPictureBox();
+                    return;
+                }
+
+                // Get desktop window rect (may be virtual-screen sized)
+                if (!GetWindowRect(desktopTopHwnd, out RECT rect))
+                {
+                    CaptureFullScreenToPictureBox();
+                    return;
+                }
+
+                int fullWidth = rect.Right - rect.Left;
+                int fullHeight = rect.Bottom - rect.Top;
+                if (fullWidth <= 0 || fullHeight <= 0)
+                {
+                    CaptureFullScreenToPictureBox();
+                    return;
+                }
+
+                // Capture the desktop top-level window into a bitmap (this gives icons but usually black background)
+                Bitmap iconsBmp = null;
+                try
+                {
+                    iconsBmp = new Bitmap(fullWidth, fullHeight, PixelFormat.Format24bppRgb);
+                    using (Graphics g = Graphics.FromImage(iconsBmp))
+                    {
+                        IntPtr hdc = g.GetHdc();
+                        bool ok = PrintWindow(desktopTopHwnd, hdc, 0);
+                        g.ReleaseHdc(hdc);
+
+                        if (!ok)
+                        {
+                            // fallback draw - should rarely happen
+                            g.DrawImageCopy(new Bitmap(fullWidth, fullHeight), 0, 0);
+                        }
+                    }
+                }
+                catch
+                {
+                    iconsBmp?.Dispose();
+                    CaptureFullScreenToPictureBox();
+                    return;
+                }
+
+                // Decide which monitor area to show. By default show primary monitor.
+                Rectangle targetMonitor = Screen.PrimaryScreen.Bounds;
+
+                // Compute crop offset inside the captured iconsBmp (captured origin corresponds to rect.Left/Top)
+                Rectangle bmpBounds = new Rectangle(0, 0, iconsBmp.Width, iconsBmp.Height);
+                Rectangle cropRect = new Rectangle(
+                    targetMonitor.Left - rect.Left,
+                    targetMonitor.Top - rect.Top,
+                    targetMonitor.Width,
+                    targetMonitor.Height);
+
+                cropRect = Rectangle.Intersect(bmpBounds, cropRect);
+                Bitmap iconsCropped = null;
+                if (cropRect.Width > 0 && cropRect.Height > 0)
+                {
+                    iconsCropped = iconsBmp.Clone(cropRect, iconsBmp.PixelFormat);
+                    iconsBmp.Dispose();
+                    iconsBmp = null;
+                }
+                else
+                {
+                    // couldn't crop properly -> fallback
+                    iconsCropped = iconsBmp;
+                    iconsBmp = null;
+                }
+
+                // Target display size (the PictureBox client size)
+                int targetW = Math.Max(1, desktopPictureBox.ClientSize.Width);
+                int targetH = Math.Max(1, desktopPictureBox.ClientSize.Height);
+
+                // Prepare final composed bitmap
+                using (Bitmap composed = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(composed))
+                    {
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighSpeed;//.HighQuality;
+                        g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighSpeed;//.HighQuality;
+
+                        if (cachedWallpaper != null)
+                        {
+                            // draw cachedWallpaper scaled / centered / cropped as you prefer:
+                            g.DrawImage(cachedWallpaper, new Rectangle(0, 0, targetW, targetH),
+                                        new Rectangle(0, 0, cachedWallpaper.Width, cachedWallpaper.Height),
+                                        GraphicsUnit.Pixel);
+                        }
+                        else
+                        {
+                            g.Clear(Color.Black);
+                        }
+
+
+                        // 2) Draw the icons layer on top, using a color-key to treat pure black as transparent.
+                        if (iconsCropped != null)
+                        {
+                            // Use ImageAttributes to treat black (0,0,0) as transparent so wallpaper shows through.
+                            using (ImageAttributes ia = new ImageAttributes())
+                            {
+                                // treat exact black as transparent. NOTE: if icons contain true black pixels,
+                                // they will also become transparent. If this is a problem, we can build a custom mask.
+                                ia.SetColorKey(Color.FromArgb(0, 0, 0), Color.FromArgb(0, 0, 0));
+
+                                // Draw iconsCropped scaled from its size to the PictureBox size
+                                g.DrawImage(
+                                            iconsCropped,
+                                            new Rectangle(0, 0, targetW, targetH), // destination rectangle
+                                            0, 0,                                  // source X,Y
+                                            iconsCropped.Width,                     // source width
+                                            iconsCropped.Height,                    // source height
+                                            GraphicsUnit.Pixel,
+                                            ia                                      // ImageAttributes
+                                        );
+
+                            }
+                        }
+                    }
+
+                    // Swap composed bitmap into the PictureBox (copy to ensure independence)
+                    Image old = desktopPictureBox.Image;
+                    desktopPictureBox.Image = new Bitmap(composed);
+                    old?.Dispose();
+                }
+
+                // cleanup
+                iconsCropped?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Desktop capture error (compose): {ex.Message}");
+                // fallback to a simpler capture so UI remains responsive
+                CaptureFullScreenToPictureBox();
+            }
+        }
+
+
+        // small helper fallback - use fullscreen copy
+        private void CaptureFullScreenToPictureBox()
+        {
+            try
+            {
+                using (Bitmap screen = new Bitmap(desktopWidth, desktopHeight, PixelFormat.Format24bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(screen))
+                    {
+                        g.CopyFromScreen(0, 0, 0, 0, new Size(desktopWidth, desktopHeight), CopyPixelOperation.SourceCopy);
+                    }
+                    Image old = desktopPictureBox.Image;
+                    desktopPictureBox.Image = new Bitmap(screen);
+                    old?.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Fallback capture error: {ex.Message}");
+            }
+        }
+
+        private void OnDesktopMouseDown(object sender, MouseEventArgs e)
+        {
+            // Handle left-click for desktop interaction
+            if (e.Button == MouseButtons.Left)
+            {
+                Point desktopCoords = ConvertToDesktopCoordinates(e.Location);
+                if (desktopCoords == Point.Empty) return;
+                PerformDesktopDoubleClick(desktopCoords.X, desktopCoords.Y);
+            }
+            // Handle right-click to start dragging the window
+            else if (e.Button == MouseButtons.Right)
+            {
+                isDragging = true;
+                dragStartPoint = new Point(e.X, e.Y); // Store the starting point
+            }
+        }
+
+        // This method moves the form when the mouse is dragged
+        private void OnDesktopMouseMove(object sender, MouseEventArgs e)
+        {
+            if (isDragging)
+            {
+                // Get the current position of the mouse on the screen
+                Point currentScreenPos = PointToScreen(e.Location);
+
+                // Calculate the new location for the form
+                // It's the current mouse position minus the offset from where the drag started
+                this.Location = new Point(currentScreenPos.X - this.dragStartPoint.X,
+                                          currentScreenPos.Y - this.dragStartPoint.Y);
+            }
+        }
+
+        // This method stops the dragging when the mouse button is released
+        private void OnDesktopMouseUp(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right)
+            {
+                isDragging = false;
+            }
+        }
+
+        private void OnDesktopMouseDoubleClick(object sender, MouseEventArgs e)
+        {
+            // If the right mouse button was double-clicked, close the form.
+            if (e.Button == MouseButtons.Right)
+            {
+                this.Close();
+            }
+        }
+
+        /// <summary>
+        /// Convert PictureBox coordinate to desktop (screen) coordinate.
+        /// Then returns point relative to primary screen top-left (screen coordinates).
+        /// </summary>
+        private Point ConvertToDesktopCoordinates(Point controlPoint)
+        {
+            if (desktopPictureBox.Image == null) return Point.Empty;
+
+            Rectangle imageBounds = GetImageBoundsInPictureBox();
+            if (!imageBounds.Contains(controlPoint)) return Point.Empty;
+
+            double relativeX = (double)(controlPoint.X - imageBounds.X) / imageBounds.Width;
+            double relativeY = (double)(controlPoint.Y - imageBounds.Y) / imageBounds.Height;
+
+            int desktopX = (int)(relativeX * desktopWidth);
+            int desktopY = (int)(relativeY * desktopHeight);
+
+            desktopX = Math.Max(0, Math.Min(desktopWidth - 1, desktopX));
+            desktopY = Math.Max(0, Math.Min(desktopHeight - 1, desktopY));
+
+            return new Point(desktopX, desktopY);
+        }
+
+        private Rectangle GetImageBoundsInPictureBox()
+        {
+            if (desktopPictureBox.Image == null) return Rectangle.Empty;
+
+            int pbWidth = desktopPictureBox.Width;
+            int pbHeight = desktopPictureBox.Height;
+            int imgWidth = desktopPictureBox.Image.Width;
+            int imgHeight = desktopPictureBox.Image.Height;
+
+            double pbAspect = (double)pbWidth / pbHeight;
+            double imgAspect = (double)imgWidth / imgHeight;
+
+            int displayWidth, displayHeight, x, y;
+            if (pbAspect > imgAspect)
+            {
+                displayHeight = pbHeight;
+                displayWidth = (int)(pbHeight * imgAspect);
+                x = (pbWidth - displayWidth) / 2;
+                y = 0;
+            }
+            else
+            {
+                displayWidth = pbWidth;
+                displayHeight = (int)(pbWidth / imgAspect);
+                x = 0;
+                y = (pbHeight - displayHeight) / 2;
+            }
+
+            return new Rectangle(x, y, displayWidth, displayHeight);
+        }
+
+        /// <summary>
+        /// Perform a double click on the desktop icons by posting messages directly to the SysListView32 window.
+        /// This bypasses top-most windows because we post the message to the desktop listview.
+        /// </summary>
+        private void PerformDesktopDoubleClick(int screenX, int screenY)
+        {
+            try
+            {
+                if (desktopListViewHwnd == IntPtr.Zero)
+                {
+                    FindDesktopHandles();
+                    if (desktopListViewHwnd == IntPtr.Zero)
+                    {
+                        System.Diagnostics.Debug.WriteLine("Desktop listview handle not found; cannot post click.");
+                        return;
+                    }
+                }
+
+                // Convert screen coordinates to client coordinates of the listview
+                POINT pt = new POINT(screenX, screenY);
+                // ScreenToClient expects screen coords relative to the target window, but our API requires
+                // translating using MapWindowPoints when dealing with different windows. We'll call ScreenToClient on the listview.
+                bool ok = ScreenToClient(desktopListViewHwnd, ref pt);
+                if (!ok)
+                {
+                    // as a fallback, convert using desktop top window rect offset
+                    if (desktopTopHwnd != IntPtr.Zero && GetWindowRect(desktopTopHwnd, out RECT r))
+                    {
+                        pt.X = screenX - r.Left;
+                        pt.Y = screenY - r.Top;
+                    }
+                }
+
+                // lParam format: (y << 16) | (x & 0xFFFF)
+                IntPtr lParamDown = (IntPtr)((pt.Y << 16) | (pt.X & 0xFFFF));
+                UIntPtr wParam = (UIntPtr)MK_LBUTTON;
+
+                // Send sequence: down, up, dblclk, up (some combos might also accept dblclk only, but this is robust)
+                PostMessage(desktopListViewHwnd, WM_LBUTTONDOWN, wParam, lParamDown);
+                PostMessage(desktopListViewHwnd, WM_LBUTTONUP, wParam, lParamDown);
+
+                // short delay between clicks is helpful on some systems
+                System.Threading.Thread.Sleep(INTER_CLICK_DELAY_MS);
+
+                PostMessage(desktopListViewHwnd, WM_LBUTTONDBLCLK, wParam, lParamDown);
+                PostMessage(desktopListViewHwnd, WM_LBUTTONUP, wParam, lParamDown);
+
+                System.Diagnostics.Debug.WriteLine($"Posted double-click to desktop listview at client coords {pt.X},{pt.Y} (screen {screenX},{screenY}).");
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Double-click post error: {ex.Message}");
+            }
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.Escape)
+            {
+                this.Close();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+    }
+
+    public class Program
+    {
+        [STAThread]
+        public static void Main()
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            try
+            {
+                using (var form = new DesktopMirrorForm())
+                {
+                    Application.Run(form);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Error starting Desktop Mirror: {ex.Message}", "Error",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+    }
+
+    // small extension: Graphics helper to avoid requiring System.Drawing.Common overloads
+    internal static class GraphicsExtensions
+    {
+        public static void DrawImageCopy(this Graphics g, Bitmap bmp, int x, int y)
+        {
+            g.DrawImage(bmp, x, y, bmp.Width, bmp.Height);
+        }
+    }
+}
