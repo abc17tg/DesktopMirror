@@ -72,6 +72,10 @@ namespace DesktopMirror
         // The handle of the top-level desktop window we print (could be WorkerW/Progman)
         private IntPtr desktopTopHwnd = IntPtr.Zero;
 
+        // Reusable bitmaps for performance (avoid reallocating each capture if sizes match)
+        private Bitmap reusableIconsBmp = null;
+        private Bitmap reusableComposedBmp = null;
+
         public DesktopMirrorForm()
         {
             InitializeComponent();
@@ -105,7 +109,6 @@ namespace DesktopMirror
             desktopPictureBox.MouseDoubleClick += OnDesktopMouseDoubleClick;
             desktopPictureBox.BackColor = Color.Black;
             this.Controls.Add(desktopPictureBox);
-
 
             this.ResumeLayout(false);
         }
@@ -214,6 +217,11 @@ namespace DesktopMirror
             refreshTimer?.Dispose();
             desktopPictureBox?.Image?.Dispose();
 
+            reusableIconsBmp?.Dispose();
+            reusableIconsBmp = null;
+            reusableComposedBmp?.Dispose();
+            reusableComposedBmp = null;
+
             base.OnFormClosed(e);
         }
 
@@ -312,36 +320,32 @@ namespace DesktopMirror
                     return;
                 }
 
-                // Capture the desktop top-level window into a bitmap (this gives icons but usually black background)
-                Bitmap iconsBmp = null;
-                try
+                // Reuse or create icons bitmap
+                if (reusableIconsBmp == null || reusableIconsBmp.Width != fullWidth || reusableIconsBmp.Height != fullHeight)
                 {
-                    iconsBmp = new Bitmap(fullWidth, fullHeight, PixelFormat.Format24bppRgb);
-                    using (Graphics g = Graphics.FromImage(iconsBmp))
-                    {
-                        IntPtr hdc = g.GetHdc();
-                        bool ok = PrintWindow(desktopTopHwnd, hdc, 0);
-                        g.ReleaseHdc(hdc);
-
-                        if (!ok)
-                        {
-                            // fallback draw - should rarely happen
-                            g.DrawImageCopy(new Bitmap(fullWidth, fullHeight), 0, 0);
-                        }
-                    }
+                    reusableIconsBmp?.Dispose();
+                    reusableIconsBmp = new Bitmap(fullWidth, fullHeight, PixelFormat.Format24bppRgb);
                 }
-                catch
+
+                // Capture the desktop top-level window into the reusable bitmap (this gives icons but usually black background)
+                using (Graphics g = Graphics.FromImage(reusableIconsBmp))
                 {
-                    iconsBmp?.Dispose();
-                    CaptureFullScreenToPictureBox();
-                    return;
+                    IntPtr hdc = g.GetHdc();
+                    bool ok = PrintWindow(desktopTopHwnd, hdc, 0);
+                    g.ReleaseHdc(hdc);
+
+                    if (!ok)
+                    {
+                        // fallback draw - should rarely happen
+                        g.Clear(Color.Black); // Clear instead of drawing empty bitmap
+                    }
                 }
 
                 // Decide which monitor area to show. By default show primary monitor.
                 Rectangle targetMonitor = Screen.PrimaryScreen.Bounds;
 
                 // Compute crop offset inside the captured iconsBmp (captured origin corresponds to rect.Left/Top)
-                Rectangle bmpBounds = new Rectangle(0, 0, iconsBmp.Width, iconsBmp.Height);
+                Rectangle bmpBounds = new Rectangle(0, 0, reusableIconsBmp.Width, reusableIconsBmp.Height);
                 Rectangle cropRect = new Rectangle(
                     targetMonitor.Left - rect.Left,
                     targetMonitor.Top - rect.Top,
@@ -349,79 +353,93 @@ namespace DesktopMirror
                     targetMonitor.Height);
 
                 cropRect = Rectangle.Intersect(bmpBounds, cropRect);
+
                 Bitmap iconsCropped = null;
                 if (cropRect.Width > 0 && cropRect.Height > 0)
                 {
-                    iconsCropped = iconsBmp.Clone(cropRect, iconsBmp.PixelFormat);
-                    iconsBmp.Dispose();
-                    iconsBmp = null;
+                    if (cropRect.X == 0 && cropRect.Y == 0 && cropRect.Width == reusableIconsBmp.Width && cropRect.Height == reusableIconsBmp.Height)
+                    {
+                        iconsCropped = reusableIconsBmp;
+                    }
+                    else
+                    {
+                        iconsCropped = reusableIconsBmp.Clone(cropRect, reusableIconsBmp.PixelFormat);
+                    }
                 }
                 else
                 {
                     // couldn't crop properly -> fallback
-                    iconsCropped = iconsBmp;
-                    iconsBmp = null;
+                    iconsCropped = reusableIconsBmp;
                 }
 
                 // Target display size (the PictureBox client size)
                 int targetW = Math.Max(1, desktopPictureBox.ClientSize.Width);
                 int targetH = Math.Max(1, desktopPictureBox.ClientSize.Height);
 
-                // Prepare final composed bitmap
-                using (Bitmap composed = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb))
+                // Reuse or create composed bitmap
+                if (reusableComposedBmp == null || reusableComposedBmp.Width != targetW || reusableComposedBmp.Height != targetH)
                 {
-                    using (Graphics g = Graphics.FromImage(composed))
-                    {
-                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
-                        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighSpeed;//.HighQuality;
-                        g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighSpeed;//.HighQuality;
-
-                        if (cachedWallpaper != null)
-                        {
-                            // draw cachedWallpaper scaled / centered / cropped as you prefer:
-                            g.DrawImage(cachedWallpaper, new Rectangle(0, 0, targetW, targetH),
-                                        new Rectangle(0, 0, cachedWallpaper.Width, cachedWallpaper.Height),
-                                        GraphicsUnit.Pixel);
-                        }
-                        else
-                        {
-                            g.Clear(Color.Black);
-                        }
-
-
-                        // 2) Draw the icons layer on top, using a color-key to treat pure black as transparent.
-                        if (iconsCropped != null)
-                        {
-                            // Use ImageAttributes to treat black (0,0,0) as transparent so wallpaper shows through.
-                            using (ImageAttributes ia = new ImageAttributes())
-                            {
-                                // treat exact black as transparent. NOTE: if icons contain true black pixels,
-                                // they will also become transparent. If this is a problem, we can build a custom mask.
-                                ia.SetColorKey(Color.FromArgb(0, 0, 0), Color.FromArgb(0, 0, 0));
-
-                                // Draw iconsCropped scaled from its size to the PictureBox size
-                                g.DrawImage(
-                                            iconsCropped,
-                                            new Rectangle(0, 0, targetW, targetH), // destination rectangle
-                                            0, 0,                                  // source X,Y
-                                            iconsCropped.Width,                     // source width
-                                            iconsCropped.Height,                    // source height
-                                            GraphicsUnit.Pixel,
-                                            ia                                      // ImageAttributes
-                                        );
-
-                            }
-                        }
-                    }
-
-                    // Swap composed bitmap into the PictureBox (copy to ensure independence)
-                    Image old = desktopPictureBox.Image;
-                    desktopPictureBox.Image = new Bitmap(composed);
-                    old?.Dispose();
+                    reusableComposedBmp?.Dispose();
+                    reusableComposedBmp = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb);
                 }
 
-                // cleanup
-                iconsCropped?.Dispose();
+                // Prepare final composed bitmap
+                using (Graphics g = Graphics.FromImage(reusableComposedBmp))
+                {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighSpeed;
+                    g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighSpeed;
+
+                    if (cachedWallpaper != null)
+                    {
+                        // draw cachedWallpaper scaled / centered / cropped as you prefer:
+                        g.DrawImage(cachedWallpaper, new Rectangle(0, 0, targetW, targetH),
+                                    new Rectangle(0, 0, cachedWallpaper.Width, cachedWallpaper.Height),
+                                    GraphicsUnit.Pixel);
+                    }
+                    else
+                    {
+                        g.Clear(Color.Black);
+                    }
+
+                    // 2) Draw the icons layer on top, using a color-key to treat pure black as transparent.
+                    if (iconsCropped != null)
+                    {
+                        // Use ImageAttributes to treat black (0,0,0) as transparent so wallpaper shows through.
+                        using (ImageAttributes ia = new ImageAttributes())
+                        {
+                            // treat exact black as transparent. NOTE: if icons contain true black pixels,
+                            // they will also become transparent. If this is a problem, we can build a custom mask.
+                            ia.SetColorKey(Color.FromArgb(0, 0, 0), Color.FromArgb(0, 0, 0));
+
+                            // Draw iconsCropped scaled from its size to the PictureBox size
+                            g.DrawImage(
+                                        iconsCropped,
+                                        new Rectangle(0, 0, targetW, targetH), // destination rectangle
+                                        0, 0,                                  // source X,Y
+                                        iconsCropped.Width,                     // source width
+                                        iconsCropped.Height,                    // source height
+                                        GraphicsUnit.Pixel,
+                                        ia                                      // ImageAttributes
+                                    );
+
+                        }
+                    }
+                }
+
+                // Assign the reusable composed bitmap directly to the PictureBox (no extra copy)
+                Image oldImage = desktopPictureBox.Image;
+                desktopPictureBox.Image = reusableComposedBmp;
+                if (oldImage != null && oldImage != desktopPictureBox.Image)
+                {
+                    oldImage.Dispose();
+                }
+
+                // cleanup (dispose cloned cropped if it was cloned)
+                if (iconsCropped != reusableIconsBmp)
+                {
+                    iconsCropped?.Dispose();
+                }
             }
             catch (Exception ex)
             {
@@ -431,21 +449,37 @@ namespace DesktopMirror
             }
         }
 
-
         // small helper fallback - use fullscreen copy
         private void CaptureFullScreenToPictureBox()
         {
             try
             {
+                // Target display size
+                int targetW = Math.Max(1, desktopPictureBox.ClientSize.Width);
+                int targetH = Math.Max(1, desktopPictureBox.ClientSize.Height);
+
+                // Capture full screen and scale to target
                 using (Bitmap screen = new Bitmap(desktopWidth, desktopHeight, PixelFormat.Format24bppRgb))
                 {
                     using (Graphics g = Graphics.FromImage(screen))
                     {
                         g.CopyFromScreen(0, 0, 0, 0, new Size(desktopWidth, desktopHeight), CopyPixelOperation.SourceCopy);
                     }
+
+                    // Scale to target size
+                    Bitmap scaled = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb);
+                    using (Graphics g = Graphics.FromImage(scaled))
+                    {
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                        g.DrawImage(screen, 0, 0, targetW, targetH);
+                    }
+
                     Image old = desktopPictureBox.Image;
-                    desktopPictureBox.Image = new Bitmap(screen);
-                    old?.Dispose();
+                    desktopPictureBox.Image = scaled;
+                    if (old != null && old != desktopPictureBox.Image)
+                    {
+                        old.Dispose();
+                    }
                 }
             }
             catch (Exception ex)
@@ -644,15 +678,6 @@ namespace DesktopMirror
                 MessageBox.Show($"Error starting Desktop Mirror: {ex.Message}", "Error",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
-        }
-    }
-
-    // small extension: Graphics helper to avoid requiring System.Drawing.Common overloads
-    internal static class GraphicsExtensions
-    {
-        public static void DrawImageCopy(this Graphics g, Bitmap bmp, int x, int y)
-        {
-            g.DrawImage(bmp, x, y, bmp.Width, bmp.Height);
         }
     }
 }
