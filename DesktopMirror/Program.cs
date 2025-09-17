@@ -128,15 +128,14 @@ namespace DesktopMirror
 
         private void SetupForm()
         {
-            // Get desktop (primary) dimensions
-            m_desktopWidth = Screen.PrimaryScreen.Bounds.Width;
-            m_desktopHeight = Screen.PrimaryScreen.Bounds.Height;
+            var primaryScreen = m_allScreens[m_currentScreenIndex]; // Initially primary
+            Rectangle primaryWorkingArea = primaryScreen.WorkingArea;
+            m_desktopWidth = primaryWorkingArea.Width;
+            m_desktopHeight = primaryWorkingArea.Height;
             InitializeWallpaperCaching();
 
             var currentScreen = Screen.FromHandle(this.Handle);
             Rectangle currentScreenBounds = currentScreen.Bounds;
-            int currentDesktopWidth = currentScreenBounds.Width;
-            int currentDesktopHeight = currentScreenBounds.Height;
             // Get DPI scaling factor
             float dpiScale = GetDpiScale();
 
@@ -145,9 +144,9 @@ namespace DesktopMirror
             int referenceResolutionHeight = 1080;
 
             // Scale height based on current resolution and DPI relative to reference
-            float resolutionScale = (float)currentDesktopHeight / referenceResolutionHeight;
+            float resolutionScale = (float)primaryWorkingArea.Height / referenceResolutionHeight;
             int initialHeight = (int)(referenceHeight * resolutionScale * (dpiScale / 1.0f)); // 1.0f = 96 DPI / 96 DPI
-            double aspectRatio = (double)m_desktopWidth / m_desktopHeight;
+            double aspectRatio = (double)primaryWorkingArea.Width / primaryWorkingArea.Height;
             int initialWidth = (int)(initialHeight * aspectRatio);
 
             this.ClientSize = new Size(initialWidth, initialHeight);
@@ -373,7 +372,7 @@ namespace DesktopMirror
                 }
 
                 // Decide which monitor area to show. By default show primary monitor.
-                Rectangle targetMonitor = m_allScreens[m_currentScreenIndex].Bounds;
+                Rectangle targetMonitor = m_allScreens[m_currentScreenIndex].WorkingArea;
 
                 // Compute crop offset inside the captured iconsBmp (captured origin corresponds to rect.Left/Top)
                 Rectangle bmpBounds = new Rectangle(0, 0, m_reusableIconsBmp.Width, m_reusableIconsBmp.Height);
@@ -423,10 +422,28 @@ namespace DesktopMirror
 
                     if (m_cachedWallpaper != null)
                     {
-                        // draw cachedWallpaper scaled / centered / cropped as you prefer:
-                        g.DrawImage(m_cachedWallpaper, new Rectangle(0, 0, targetW, targetH),
-                                    new Rectangle(0, 0, m_cachedWallpaper.Width, m_cachedWallpaper.Height),
-                                    GraphicsUnit.Pixel);
+                        Rectangle destRect = new Rectangle(0, 0, targetW, targetH);
+                        Rectangle srcRect = new Rectangle(0, 0, m_cachedWallpaper.Width, m_cachedWallpaper.Height);
+                        float targetAspect = (float)targetW / targetH;
+                        float wallpaperAspect = (float)m_cachedWallpaper.Width / m_cachedWallpaper.Height;
+
+                        if (wallpaperAspect > targetAspect)
+                        {
+                            // Wallpaper is wider: crop sides
+                            int cropWidth = (int)(m_cachedWallpaper.Height * targetAspect);
+                            int cropX = (m_cachedWallpaper.Width - cropWidth) / 2;
+                            srcRect = new Rectangle(cropX, 0, cropWidth, m_cachedWallpaper.Height);
+                        }
+                        else
+                        {
+                            // Wallpaper is taller: crop top/bottom
+                            int cropHeight = (int)(m_cachedWallpaper.Width / targetAspect);
+                            int cropY = (m_cachedWallpaper.Height - cropHeight) / 2;
+                            srcRect = new Rectangle(0, cropY, m_cachedWallpaper.Width, cropHeight);
+                        }
+
+                        // Draw cropped wallpaper
+                        g.DrawImage(m_cachedWallpaper, destRect, srcRect, GraphicsUnit.Pixel);
                     }
                     else
                     {
@@ -489,7 +506,7 @@ namespace DesktopMirror
                 int targetW = Math.Max(1, m_desktopPictureBox.ClientSize.Width);
                 int targetH = Math.Max(1, m_desktopPictureBox.ClientSize.Height);
 
-                Rectangle targetMonitor = m_allScreens[m_currentScreenIndex].Bounds;
+                Rectangle targetMonitor = m_allScreens[m_currentScreenIndex].WorkingArea;
 
                 // Capture full screen and scale to target
                 using (Bitmap screen = new Bitmap(targetMonitor.Width, targetMonitor.Height, PixelFormat.Format24bppRgb))
@@ -528,7 +545,7 @@ namespace DesktopMirror
             {
                 Point desktopCoords = ConvertToDesktopCoordinates(e.Location);
                 if (desktopCoords == Point.Empty) return;
-                Rectangle currentScreenBounds = m_allScreens[m_currentScreenIndex].Bounds;
+                Rectangle currentScreenBounds = m_allScreens[m_currentScreenIndex].WorkingArea;
                 int absoluteX = currentScreenBounds.Left + desktopCoords.X;
                 int absoluteY = currentScreenBounds.Top + desktopCoords.Y;
                 PerformDesktopDoubleClick(absoluteX, absoluteY);
@@ -629,7 +646,7 @@ namespace DesktopMirror
                     }
                 }
 
-                Rectangle targetMonitor = m_allScreens[m_currentScreenIndex].Bounds;
+                Rectangle targetMonitor = m_allScreens[m_currentScreenIndex].WorkingArea;
 
                 Rectangle bmpBounds = new Rectangle(0, 0, iconsBmp.Width, iconsBmp.Height);
                 Rectangle cropRect = new Rectangle(
@@ -831,15 +848,24 @@ namespace DesktopMirror
 
         private void UpdateDesktopDimensions()
         {
+            // Save current center position
+            int centerX = this.Location.X + this.Width / 2;
+            int centerY = this.Location.Y + this.Height / 2;
+
             var currentScreen = m_allScreens[m_currentScreenIndex];
-            m_desktopWidth = currentScreen.Bounds.Width;
-            m_desktopHeight = currentScreen.Bounds.Height;
+            m_desktopWidth = currentScreen.WorkingArea.Width;
+            m_desktopHeight = currentScreen.WorkingArea.Height;
 
             // Optionally resize form to match new aspect ratio, keeping height constant
             double aspectRatio = (double)m_desktopWidth / m_desktopHeight;
             int newHeight = this.ClientSize.Height;
             int newWidth = (int)(newHeight * aspectRatio);
             this.ClientSize = new Size(newWidth, newHeight);
+
+            // Adjust location to keep center fixed
+            int newX = centerX - newWidth / 2;
+            int newY = centerY - newHeight / 2;
+            this.Location = new Point(newX, newY);
         }
     }
 
