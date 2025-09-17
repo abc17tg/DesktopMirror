@@ -1,3 +1,4 @@
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -81,6 +82,9 @@ namespace DesktopMirror
         private Screen[] m_allScreens = Screen.AllScreens;
         private int m_currentScreenIndex;
 
+        private Timer m_animationTimer;
+        private int m_animationPosition;
+
         public DesktopMirrorForm()
         {
             InitializeComponent();
@@ -88,6 +92,10 @@ namespace DesktopMirror
             SetupForm();
             FindDesktopHandles();
             StartDesktopCapture();
+            m_animationTimer = new Timer();
+            m_animationTimer.Interval = 1;
+            m_animationTimer.Tick += OnAnimationTimerTick;
+            TriggerAnimation();
         }
 
         private void InitializeComponent()
@@ -245,6 +253,8 @@ namespace DesktopMirror
             // existing cleanup...
             m_refreshTimer?.Stop();
             m_refreshTimer?.Dispose();
+            m_animationTimer?.Stop();
+            m_animationTimer?.Dispose();
             m_desktopPictureBox?.Image?.Dispose();
 
             m_reusableIconsBmp?.Dispose();
@@ -715,6 +725,47 @@ namespace DesktopMirror
                 Rectangle borderRect = new Rectangle(0, 0, m_desktopPictureBox.ClientSize.Width - 1, m_desktopPictureBox.ClientSize.Height - 1);
                 e.Graphics.DrawRectangle(pen, borderRect);
             }
+
+            /*if (m_animationTimer.Enabled)
+            {
+                float t = (float)m_animationPosition / (float)Math.Sqrt(m_desktopPictureBox.Width * m_desktopPictureBox.Width + m_desktopPictureBox.Height * m_desktopPictureBox.Height);
+                int x = (int)(t * (m_desktopPictureBox.Width / m_desktopPictureBox.Height) * m_desktopPictureBox.Width);
+                int y = m_desktopPictureBox.Height - (int)(t * m_desktopPictureBox.Height); // From bottom to top
+
+                using (Brush brush = new LinearGradientBrush(
+                    new Point(x - m_desktopPictureBox.Width, y + m_desktopPictureBox.Height / 2), // Start of gradient (bottom-left relative to position)
+                    new Point(x + m_desktopPictureBox.Width, y - m_desktopPictureBox.Height / 2), // End of gradient (top-right relative to position)
+                    Color.FromArgb(0, 255, 255, 255), // Transparent white start
+                    Color.FromArgb(30, 255, 255, 255))) // Semi-opaque white peak
+                {
+                    e.Graphics.FillRectangle(brush, x - m_desktopPictureBox.Width / 2, y - m_desktopPictureBox.Height / 2, m_desktopPictureBox.Width * 2, m_desktopPictureBox.Height * 2);
+                }
+            }*/
+
+            if (m_animationTimer.Enabled)
+            {
+                float t = (float)m_animationPosition / (float)Math.Sqrt(m_desktopPictureBox.Width * m_desktopPictureBox.Width + m_desktopPictureBox.Height * m_desktopPictureBox.Height);
+                int x = (int)(t * (m_desktopPictureBox.Width / m_desktopPictureBox.Height) * m_desktopPictureBox.Width);
+                int y = m_desktopPictureBox.Height - (int)(t * m_desktopPictureBox.Height); // From bottom to top
+
+                // Band size proportional to form's diagonal (1/3 for a focused effect)
+                int bandSize = (int)(Math.Sqrt(m_desktopPictureBox.Width * m_desktopPictureBox.Width + m_desktopPictureBox.Height * m_desktopPictureBox.Height));
+                int halfBandSize = bandSize / 2;
+
+                // Define gradient along the diagonal path
+                using (Brush brush = new LinearGradientBrush(
+                    new Point(x - halfBandSize, y + halfBandSize), // Start at bottom-left of band
+                    new Point(x + halfBandSize, y - halfBandSize), // End at top-right of band
+                    Color.FromArgb(0, 255, 255, 255), // Fully transparent start
+                    Color.FromArgb(50, 255, 255, 255))) // Peak opacity
+                {
+                    // Add color stops for smoother transition
+                    LinearGradientBrush linearBrush = (LinearGradientBrush)brush;
+                    linearBrush.SetSigmaBellShape(0.9f, 0.7f);
+                    //linearBrush.SetBlendTriangularShape(0.5f, 1.0f); // Peak at middle, fade both sides
+                    e.Graphics.FillRectangle(brush, x - halfBandSize, y - halfBandSize, bandSize*2, bandSize*2);
+                }
+            }
         }
 
         /// <summary>
@@ -837,6 +888,7 @@ namespace DesktopMirror
                     m_currentScreenIndex = (m_currentScreenIndex + 1) % m_allScreens.Length;
                     UpdateDesktopDimensions();
                     CaptureDesktop(null, null);
+                    TriggerAnimation();
                     return true;
                 case Keys.H:
                     MessageBox.Show("Help:\n- Left-click: Interact with desktop (it opens files and programs from the desktop)\n- Right-click drag: Move the window\n- Right-double-click: Close the app\n- ESC: Close the app\n- Tab: Cycles between desktops", "Desktop Mirror Help", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -866,6 +918,27 @@ namespace DesktopMirror
             int newX = centerX - newWidth / 2;
             int newY = centerY - newHeight / 2;
             this.Location = new Point(newX, newY);
+        }
+
+        private void TriggerAnimation()
+        {
+            m_animationPosition = -m_desktopPictureBox.Width; // Start off-screen left
+            m_animationTimer.Start();
+        }
+
+        private void OnAnimationTimerTick(object sender, EventArgs e)
+        {
+            m_animationPosition += (int)m_desktopPictureBox.Width / 10;
+            int maxDistance = (int)Math.Sqrt(m_desktopPictureBox.Width * m_desktopPictureBox.Width + m_desktopPictureBox.Height * m_desktopPictureBox.Height) * 2;
+            if (m_animationPosition > maxDistance)
+            {
+                m_animationTimer.Stop();
+                CaptureDesktop(null, null); // Restore normal view
+            }
+            else
+            {
+                m_desktopPictureBox.Invalidate(); // Redraw with updated position
+            }
         }
     }
 
