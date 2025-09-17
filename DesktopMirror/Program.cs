@@ -726,22 +726,6 @@ namespace DesktopMirror
                 e.Graphics.DrawRectangle(pen, borderRect);
             }
 
-            /*if (m_animationTimer.Enabled)
-            {
-                float t = (float)m_animationPosition / (float)Math.Sqrt(m_desktopPictureBox.Width * m_desktopPictureBox.Width + m_desktopPictureBox.Height * m_desktopPictureBox.Height);
-                int x = (int)(t * (m_desktopPictureBox.Width / m_desktopPictureBox.Height) * m_desktopPictureBox.Width);
-                int y = m_desktopPictureBox.Height - (int)(t * m_desktopPictureBox.Height); // From bottom to top
-
-                using (Brush brush = new LinearGradientBrush(
-                    new Point(x - m_desktopPictureBox.Width, y + m_desktopPictureBox.Height / 2), // Start of gradient (bottom-left relative to position)
-                    new Point(x + m_desktopPictureBox.Width, y - m_desktopPictureBox.Height / 2), // End of gradient (top-right relative to position)
-                    Color.FromArgb(0, 255, 255, 255), // Transparent white start
-                    Color.FromArgb(30, 255, 255, 255))) // Semi-opaque white peak
-                {
-                    e.Graphics.FillRectangle(brush, x - m_desktopPictureBox.Width / 2, y - m_desktopPictureBox.Height / 2, m_desktopPictureBox.Width * 2, m_desktopPictureBox.Height * 2);
-                }
-            }*/
-
             if (m_animationTimer.Enabled)
             {
                 float t = (float)m_animationPosition / (float)Math.Sqrt(m_desktopPictureBox.Width * m_desktopPictureBox.Width + m_desktopPictureBox.Height * m_desktopPictureBox.Height);
@@ -913,11 +897,13 @@ namespace DesktopMirror
             int newHeight = this.ClientSize.Height;
             int newWidth = (int)(newHeight * aspectRatio);
             this.ClientSize = new Size(newWidth, newHeight);
+            this.Visible = false;
 
             // Adjust location to keep center fixed
             int newX = centerX - newWidth / 2;
             int newY = centerY - newHeight / 2;
             this.Location = new Point(newX, newY);
+            this.Visible = true;
         }
 
         private void TriggerAnimation()
