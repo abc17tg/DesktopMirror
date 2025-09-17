@@ -78,9 +78,13 @@ namespace DesktopMirror
         private Bitmap m_reusableIconsBmp = null;
         private Bitmap m_reusableComposedBmp = null;
 
+        private Screen[] m_allScreens = Screen.AllScreens;
+        private int m_currentScreenIndex;
+
         public DesktopMirrorForm()
         {
             InitializeComponent();
+            m_currentScreenIndex = Array.FindIndex(m_allScreens, s => s.Primary);
             SetupForm();
             FindDesktopHandles();
             StartDesktopCapture();
@@ -369,7 +373,7 @@ namespace DesktopMirror
                 }
 
                 // Decide which monitor area to show. By default show primary monitor.
-                Rectangle targetMonitor = Screen.PrimaryScreen.Bounds;
+                Rectangle targetMonitor = m_allScreens[m_currentScreenIndex].Bounds;
 
                 // Compute crop offset inside the captured iconsBmp (captured origin corresponds to rect.Left/Top)
                 Rectangle bmpBounds = new Rectangle(0, 0, m_reusableIconsBmp.Width, m_reusableIconsBmp.Height);
@@ -485,12 +489,14 @@ namespace DesktopMirror
                 int targetW = Math.Max(1, m_desktopPictureBox.ClientSize.Width);
                 int targetH = Math.Max(1, m_desktopPictureBox.ClientSize.Height);
 
+                Rectangle targetMonitor = m_allScreens[m_currentScreenIndex].Bounds;
+
                 // Capture full screen and scale to target
-                using (Bitmap screen = new Bitmap(m_desktopWidth, m_desktopHeight, PixelFormat.Format24bppRgb))
+                using (Bitmap screen = new Bitmap(targetMonitor.Width, targetMonitor.Height, PixelFormat.Format24bppRgb))
                 {
                     using (Graphics g = Graphics.FromImage(screen))
                     {
-                        g.CopyFromScreen(0, 0, 0, 0, new Size(m_desktopWidth, m_desktopHeight), CopyPixelOperation.SourceCopy);
+                        g.CopyFromScreen(targetMonitor.Left, targetMonitor.Top, 0, 0, new Size(targetMonitor.Width, targetMonitor.Height), CopyPixelOperation.SourceCopy);
                     }
 
                     // Scale to target size
@@ -522,7 +528,10 @@ namespace DesktopMirror
             {
                 Point desktopCoords = ConvertToDesktopCoordinates(e.Location);
                 if (desktopCoords == Point.Empty) return;
-                PerformDesktopDoubleClick(desktopCoords.X, desktopCoords.Y);
+                Rectangle currentScreenBounds = m_allScreens[m_currentScreenIndex].Bounds;
+                int absoluteX = currentScreenBounds.Left + desktopCoords.X;
+                int absoluteY = currentScreenBounds.Top + desktopCoords.Y;
+                PerformDesktopDoubleClick(absoluteX, absoluteY);
                 bool isIcon = IsIconClick(desktopCoords);
                 if (isIcon)
                 {
@@ -620,7 +629,7 @@ namespace DesktopMirror
                     }
                 }
 
-                Rectangle targetMonitor = Screen.PrimaryScreen.Bounds;
+                Rectangle targetMonitor = m_allScreens[m_currentScreenIndex].Bounds;
 
                 Rectangle bmpBounds = new Rectangle(0, 0, iconsBmp.Width, iconsBmp.Height);
                 Rectangle cropRect = new Rectangle(
@@ -802,12 +811,35 @@ namespace DesktopMirror
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (keyData == Keys.Escape)
+            switch (keyData)
             {
-                this.Close();
-                return true;
+                case Keys.Escape:
+                    this.Close();
+                    return true;
+                case Keys.Tab:
+                    m_currentScreenIndex = (m_currentScreenIndex + 1) % m_allScreens.Length;
+                    UpdateDesktopDimensions();
+                    CaptureDesktop(null, null);
+                    return true;
+                case Keys.H:
+                    MessageBox.Show("Help:\n- Left-click: Interact with desktop (it opens files and programs from the desktop)\n- Right-click drag: Move the window\n- Right-double-click: Close the app\n- ESC: Close the app\n- Tab: Cycles between desktops", "Desktop Mirror Help", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return true;
+                default:
+                    return base.ProcessCmdKey(ref msg, keyData);
             }
-            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void UpdateDesktopDimensions()
+        {
+            var currentScreen = m_allScreens[m_currentScreenIndex];
+            m_desktopWidth = currentScreen.Bounds.Width;
+            m_desktopHeight = currentScreen.Bounds.Height;
+
+            // Optionally resize form to match new aspect ratio, keeping height constant
+            double aspectRatio = (double)m_desktopWidth / m_desktopHeight;
+            int newHeight = this.ClientSize.Height;
+            int newWidth = (int)(newHeight * aspectRatio);
+            this.ClientSize = new Size(newWidth, newHeight);
         }
     }
 
