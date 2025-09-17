@@ -17,6 +17,8 @@ namespace DesktopMirror
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string lpszClass, string lpszWindow);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
         private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -496,6 +498,9 @@ namespace DesktopMirror
                 Point desktopCoords = ConvertToDesktopCoordinates(e.Location);
                 if (desktopCoords == Point.Empty) return;
                 PerformDesktopDoubleClick(desktopCoords.X, desktopCoords.Y);
+                Thread.Sleep(INTER_CLICK_DELAY_MS*10);
+                if(this.Handle != GetForegroundWindow())
+                    this.Close();
             }
             // Handle right-click to start dragging the window
             else if (e.Button == MouseButtons.Right)
