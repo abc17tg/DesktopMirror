@@ -90,8 +90,6 @@ namespace DesktopMirror
         {
             this.SuspendLayout();
 
-            //this.AutoScaleDimensions = new SizeF(8F, 16F);
-            //this.AutoScaleMode = AutoScaleMode.Font;
             this.Name = "DesktopMirrorForm";
             this.Text = "Desktop Mirror - Left-click to interact, ESC to exit";
             this.TopMost = true;
@@ -101,10 +99,9 @@ namespace DesktopMirror
             this.ShowIcon = true;
             this.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
 
-            // In InitializeComponent(): set SizeMode to Normal (we'll control scaling)
             m_desktopPictureBox = new PictureBox();
             m_desktopPictureBox.Dock = DockStyle.Fill;
-            m_desktopPictureBox.SizeMode = PictureBoxSizeMode.CenterImage; // we'll supply a bitmap sized to the control
+            m_desktopPictureBox.SizeMode = PictureBoxSizeMode.CenterImage;
             m_desktopPictureBox.MouseDown += OnDesktopMouseDown;
             m_desktopPictureBox.MouseMove += OnDesktopMouseMove;
             m_desktopPictureBox.MouseUp += OnDesktopMouseUp;
@@ -119,7 +116,7 @@ namespace DesktopMirror
         private float GetDpiScale()
         {
             Screen screen = Screen.FromControl(this);
-            using (Graphics g = screen.DeviceName != null ? Graphics.FromHwnd(this.Handle) : this.CreateGraphics())
+            using (Graphics g = screen.DeviceName != null ? Graphics.FromHwnd(this.IsHandleCreated ? this.Handle : IntPtr.Zero) : this.CreateGraphics())
             {
                 return g.DpiX / 96f; // 96 is the default DPI
             }
@@ -150,7 +147,7 @@ namespace DesktopMirror
             int initialWidth = (int)(initialHeight * aspectRatio);
 
             this.ClientSize = new Size(initialWidth, initialHeight);
-            
+
             int x = currentScreenBounds.Left + (currentScreenBounds.Width - initialWidth) / 2;
             int y = currentScreenBounds.Top + (currentScreenBounds.Height - initialHeight) / 2;
             this.Location = new Point(x, y);
@@ -164,7 +161,7 @@ namespace DesktopMirror
             m_refreshTimer = new Timer();
             // you can choose between a single snapshot (set Interval to 0 and call Capture once),
             // or periodic updates (e.g., 250ms). Here we keep periodic but capturing only desktop.
-            m_refreshTimer.Interval = 900; // ~3 FPS for desktop updates
+            m_refreshTimer.Interval = 900;
             m_refreshTimer.Tick += CaptureDesktop;
             m_refreshTimer.Start();
 
@@ -816,9 +813,16 @@ namespace DesktopMirror
 
     public class Program
     {
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+
+        private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
         [STAThread]
         public static void Main()
         {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
