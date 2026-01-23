@@ -41,6 +41,35 @@ namespace DesktopMirror
         // for getting the wallpaper path
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern bool SystemParametersInfo(int uAction, int uParam, StringBuilder lpvParam, int fuWinIni);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSource, int xSrc, int ySrc, int rop);
+
+        private const int SRCCOPY = 0x00CC0020;
+
+        private Bitmap CaptureWindowBitBlt(IntPtr hwnd, int width, int height)
+        {
+            IntPtr windowDC = GetDC(hwnd);
+            Bitmap bmp = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                IntPtr hdc = g.GetHdc();
+                BitBlt(hdc, 0, 0, width, height, windowDC, 0, 0, SRCCOPY);
+                g.ReleaseHdc(hdc);
+            }
+
+            ReleaseDC(hwnd, windowDC);
+            return bmp;
+        }
+
+        private const uint PW_RENDERFULLCONTENT = 0x00000002;
         private const int SPI_GETDESKWALLPAPER = 0x0073;
         private const int MAX_PATH = 260;
 
@@ -180,50 +209,52 @@ namespace DesktopMirror
             m_desktopListViewHwnd = IntPtr.Zero;
             m_desktopTopHwnd = IntPtr.Zero;
 
-            // First try quick GetShellWindow -> try its child
+            // Try multiple approaches for Windows 11 compatibility
+
+            // Approach 1: GetShellWindow
             IntPtr shell = GetShellWindow();
-            if (shell != IntPtr.Zero)
-            {
-                // Try to find SHELLDLL_DefView under it
-                IntPtr defView = FindWindowEx(shell, IntPtr.Zero, "SHELLDLL_DefView", null);
-                if (defView != IntPtr.Zero)
-                {
-                    IntPtr list = FindWindowEx(defView, IntPtr.Zero, "SysListView32", "FolderView");
-                    if (list == IntPtr.Zero)
-                        list = FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+            if (shell != IntPtr.Zero && TryFindDesktopInWindow(shell))
+                return;
 
-                    if (list != IntPtr.Zero)
-                    {
-                        m_desktopListViewHwnd = list;
-                        m_desktopTopHwnd = shell;
-                        return;
-                    }
-                }
-            }
+            // Approach 2: Find Progman
+            IntPtr progman = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Progman", null);
+            if (progman != IntPtr.Zero && TryFindDesktopInWindow(progman))
+                return;
 
-            // Enumerate windows and find a window that has a SHELLDLL_DefView child
+            // Approach 3: Enumerate all windows
             EnumWindows((hWnd, lParam) =>
             {
-                // We skip invisible windows quickly by checking class name lengths
                 var className = new StringBuilder(256);
                 GetClassName(hWnd, className, className.Capacity);
                 string cls = className.ToString();
-                // Look for any top-level that contains SHELLDLL_DefView
-                IntPtr defView = FindWindowEx(hWnd, IntPtr.Zero, "SHELLDLL_DefView", null);
-                if (defView != IntPtr.Zero)
-                {
-                    IntPtr list = FindWindowEx(defView, IntPtr.Zero, "SysListView32", "FolderView");
-                    if (list == IntPtr.Zero) list = FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
 
-                    if (list != IntPtr.Zero)
-                    {
-                        m_desktopListViewHwnd = list;
-                        m_desktopTopHwnd = hWnd;
-                        return false;
-                    }
+                // Check both Progman and WorkerW (Windows 11 sometimes uses WorkerW)
+                if (cls == "Progman" || cls == "WorkerW")
+                {
+                    if (TryFindDesktopInWindow(hWnd))
+                        return false; // Stop enumeration
                 }
-                return true;
+                return true; // Continue enumeration
             }, IntPtr.Zero);
+        }
+
+        private bool TryFindDesktopInWindow(IntPtr parentHwnd)
+        {
+            IntPtr defView = FindWindowEx(parentHwnd, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (defView != IntPtr.Zero)
+            {
+                IntPtr list = FindWindowEx(defView, IntPtr.Zero, "SysListView32", "FolderView");
+                if (list == IntPtr.Zero)
+                    list = FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+
+                if (list != IntPtr.Zero)
+                {
+                    m_desktopListViewHwnd = list;
+                    m_desktopTopHwnd = parentHwnd;
+                    return true;
+                }
+            }
+            return false;
         }
 
         // Call this once in constructor (after InitializeComponent) to load and to start listening:
@@ -359,13 +390,15 @@ namespace DesktopMirror
                 using (Graphics g = Graphics.FromImage(m_reusableIconsBmp))
                 {
                     IntPtr hdc = g.GetHdc();
-                    bool ok = PrintWindow(m_desktopTopHwnd, hdc, 0);
+                    bool ok = PrintWindow(m_desktopTopHwnd, hdc, PW_RENDERFULLCONTENT);
                     g.ReleaseHdc(hdc);
 
                     if (!ok)
                     {
-                        // fallback draw - should rarely happen
-                        g.Clear(Color.Black); // Clear instead of drawing empty bitmap
+                        // Try BitBlt as fallback
+                        var bmpBitBlt = CaptureWindowBitBlt(m_desktopTopHwnd, fullWidth, fullHeight);
+                        g.DrawImage(bmpBitBlt, 0, 0);
+                        bmpBitBlt.Dispose();
                     }
                 }
 
@@ -526,7 +559,7 @@ namespace DesktopMirror
             }
         }
 
-        private void OnDesktopMouseDown(object sender, MouseEventArgs e)
+/*        private void OnDesktopMouseDown(object sender, MouseEventArgs e)
         {
             // Handle left-click for desktop interaction
             if (e.Button == MouseButtons.Left)
@@ -557,6 +590,54 @@ namespace DesktopMirror
                 m_isDragging = true;
                 m_dragStartPoint = new Point(e.X, e.Y);
             }
+        }*/
+
+        private void OnDesktopMouseDown(object sender, MouseEventArgs e)
+        {
+            // Handle left-click for desktop interaction
+            if (e.Button == MouseButtons.Left)
+            {
+                Point desktopCoords = ConvertToDesktopCoordinates(e.Location);
+                if (desktopCoords == Point.Empty) return;
+                Rectangle currentScreenBounds = m_allScreens[m_currentScreenIndex].WorkingArea;
+                int absoluteX = currentScreenBounds.Left + desktopCoords.X;
+                int absoluteY = currentScreenBounds.Top + desktopCoords.Y;
+
+                // Get the current foreground window before the double-click
+                IntPtr foregroundBefore = GetForegroundWindow();
+
+                PerformDesktopDoubleClick(absoluteX, absoluteY);
+
+                // Check if the foreground window changed
+                IntPtr foregroundAfter = GetForegroundWindow();
+                if (foregroundAfter != foregroundBefore && foregroundAfter != this.Handle)
+                {
+                    // The double-click opened something, so close the app
+                    this.Close();
+                }
+                else
+                {
+                    // The double-click didn't open anything, so check if it was on an icon
+                    bool isIcon = IsIconClick(desktopCoords);
+                    if (isIcon)
+                    {
+                        this.Close();
+                    }
+                    else
+                    {
+                        // Just to be safe
+                        Thread.Sleep(INTER_CLICK_DELAY_MS * 10);
+                        if (this.Handle != GetForegroundWindow())
+                            this.Close();
+                    }
+                }
+            }
+            // Handle right-click to start dragging the window
+            else if (e.Button == MouseButtons.Right)
+            {
+                m_isDragging = true;
+                m_dragStartPoint = new Point(e.X, e.Y);
+            }
         }
 
         // Method to check if the click was on an icon
@@ -568,30 +649,52 @@ namespace DesktopMirror
 
             try
             {
-                int width = iconsLayer.Width;
-                int height = iconsLayer.Height;
-                bool hasNonBlack = false;
+                // Get the list view rect to adjust coordinates
+                if (!GetWindowRect(m_desktopListViewHwnd, out RECT listViewRect))
+                    return false;
 
-                for (int dx = -1; dx <= 1; dx++)
+                // Get the current monitor bounds
+                Rectangle currentScreenBounds = m_allScreens[m_currentScreenIndex].WorkingArea;
+
+                // Adjust the desktop coordinates to be relative to the list view
+                int relativeX = desktopCoords.X - (listViewRect.Left - currentScreenBounds.Left);
+                int relativeY = desktopCoords.Y - (listViewRect.Top - currentScreenBounds.Top);
+
+                // Check if the adjusted coordinates are within the icons layer bounds
+                if (relativeX < 0 || relativeX >= iconsLayer.Width || relativeY < 0 || relativeY >= iconsLayer.Height)
+                    return false;
+
+                // Sample the background color from the corners of the icons layer
+                Color backgroundColor = iconsLayer.GetPixel(0, 0);
+
+                int significantDiffCount = 0;
+                int totalChecked = 0;
+
+                // Check a 5x5 area around the adjusted point
+                for (int dx = -2; dx <= 2; dx++)
                 {
-                    for (int dy = -1; dy <= 1; dy++)
+                    for (int dy = -2; dy <= 2; dy++)
                     {
-                        int px = desktopCoords.X + dx;
-                        int py = desktopCoords.Y + dy;
-                        if (px >= 0 && px < width && py >= 0 && py < height)
+                        int px = relativeX + dx;
+                        int py = relativeY + dy;
+                        if (px >= 0 && px < iconsLayer.Width && py >= 0 && py < iconsLayer.Height)
                         {
+                            totalChecked++;
                             Color color = iconsLayer.GetPixel(px, py);
-                            if (color != Color.FromArgb(255, 0, 0, 0))
+                            // Check for pixels that are significantly different from the background
+                            int diffR = Math.Abs(color.R - backgroundColor.R);
+                            int diffG = Math.Abs(color.G - backgroundColor.G);
+                            int diffB = Math.Abs(color.B - backgroundColor.B);
+                            if (diffR > 30 || diffG > 30 || diffB > 30)
                             {
-                                hasNonBlack = true;
-                                break;
+                                significantDiffCount++;
                             }
                         }
                     }
-                    if (hasNonBlack) break;
                 }
 
-                return hasNonBlack;
+                // Consider it an icon click if at least 30% of the checked pixels are significantly different from the background
+                return totalChecked > 0 && (float)significantDiffCount / totalChecked > 0.3f;
             }
             catch (Exception ex)
             {
@@ -612,22 +715,22 @@ namespace DesktopMirror
                 if (m_desktopTopHwnd == IntPtr.Zero || m_desktopListViewHwnd == IntPtr.Zero)
                     FindDesktopHandles();
 
-                if (m_desktopTopHwnd == IntPtr.Zero)
+                if (m_desktopListViewHwnd == IntPtr.Zero)
                     return null;
 
-                if (!GetWindowRect(m_desktopTopHwnd, out RECT rect))
+                if (!GetWindowRect(m_desktopListViewHwnd, out RECT rect))
                     return null;
 
-                int fullWidth = rect.Right - rect.Left;
-                int fullHeight = rect.Bottom - rect.Top;
-                if (fullWidth <= 0 || fullHeight <= 0)
+                int width = rect.Right - rect.Left;
+                int height = rect.Bottom - rect.Top;
+                if (width <= 0 || height <= 0)
                     return null;
 
-                Bitmap iconsBmp = new Bitmap(fullWidth, fullHeight, PixelFormat.Format24bppRgb);
+                Bitmap iconsBmp = new Bitmap(width, height, PixelFormat.Format24bppRgb);
                 using (Graphics g = Graphics.FromImage(iconsBmp))
                 {
                     IntPtr hdc = g.GetHdc();
-                    bool ok = PrintWindow(m_desktopTopHwnd, hdc, 0);
+                    bool ok = PrintWindow(m_desktopListViewHwnd, hdc, PW_RENDERFULLCONTENT);
                     g.ReleaseHdc(hdc);
 
                     if (!ok)
@@ -636,27 +739,7 @@ namespace DesktopMirror
                     }
                 }
 
-                Rectangle targetMonitor = m_allScreens[m_currentScreenIndex].WorkingArea;
-
-                Rectangle bmpBounds = new Rectangle(0, 0, iconsBmp.Width, iconsBmp.Height);
-                Rectangle cropRect = new Rectangle(
-                    targetMonitor.Left - rect.Left,
-                    targetMonitor.Top - rect.Top,
-                    targetMonitor.Width,
-                    targetMonitor.Height);
-
-                cropRect = Rectangle.Intersect(bmpBounds, cropRect);
-
-                if (cropRect.Width <= 0 || cropRect.Height <= 0)
-                {
-                    iconsBmp.Dispose();
-                    return null;
-                }
-
-                Bitmap iconsCropped = iconsBmp.Clone(cropRect, iconsBmp.PixelFormat);
-                iconsBmp.Dispose();
-
-                return iconsCropped;
+                return iconsBmp;
             }
             catch (Exception ex)
             {
@@ -894,6 +977,26 @@ namespace DesktopMirror
             {
                 m_desktopPictureBox.Invalidate(); // Redraw with updated position
             }
+        }
+
+        private bool HasNonBlackPixels(Bitmap bmp)
+        {
+            int sampleCount = 0;
+            int nonBlackCount = 0;
+
+            for (int y = 0; y < bmp.Height; y += 10)
+            {
+                for (int x = 0; x < bmp.Width; x += 10)
+                {
+                    Color c = bmp.GetPixel(x, y);
+                    sampleCount++;
+                    if (c.R > 5 || c.G > 5 || c.B > 5)
+                        nonBlackCount++;
+                }
+            }
+
+            System.Diagnostics.Debug.WriteLine($"Icon capture: {nonBlackCount}/{sampleCount} non-black pixels");
+            return nonBlackCount > 0;
         }
     }
 }
